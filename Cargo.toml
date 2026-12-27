@@ -1,0 +1,11 @@
+[package]
+name = "swim-lite"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The SWIM group membership protocol on a simulated network, measured against the formulas of its paper"
+repository = "https://github.com/Urthella/swim-lite"
+
+# The experiments simulate minutes of a hundred members. Tests run them too.
+[profile.dev]
+opt-level = 2

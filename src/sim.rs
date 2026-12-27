@@ -19,6 +19,8 @@ impl Default for Network {
 }
 
 enum What {
+    /// From a member that was stuck.
+    Send(Id, Id, Message),
     Deliver(Id, Message),
     Wake(Id),
 }
@@ -27,6 +29,8 @@ pub struct Sim {
     pub now: Time,
     pub nodes: Vec<Node>,
     crashed: Vec<bool>,
+    /// Until when a member neither gets a message out nor looks at one.
+    slow_until: Vec<Time>,
     network: Network,
     config: Config,
     rng: Rng,
@@ -46,6 +50,7 @@ impl Sim {
             now: 0,
             nodes: Vec::new(),
             crashed: vec![false; n as usize],
+            slow_until: vec![0; n as usize],
             network,
             config,
             rng: Rng(0),
@@ -72,6 +77,14 @@ impl Sim {
         self.crashed[id as usize] = true;
     }
 
+    /// For the next `time` milliseconds `id` gets no message out and looks at none. As in the Lifeguard paper, it is
+    /// stuck in what it does at that point: its probing waits for the message to get out. The time for its answers and
+    /// its suspicions goes on.
+    pub fn slow_down(&mut self, id: Id, time: Time) {
+        let until = &mut self.slow_until[id as usize];
+        *until = (*until).max(self.now + time);
+    }
+
     /// Adds a member that knows only `contact`.
     pub fn join(&mut self, contact: Id) -> Id {
         let id = self.nodes.len() as Id;
@@ -80,6 +93,7 @@ impl Sim {
         node.join(contact, &mut out);
         self.nodes.push(node);
         self.crashed.push(false);
+        self.slow_until.push(0);
         self.after(id, out);
         id
     }
@@ -93,12 +107,23 @@ impl Sim {
             self.now = at;
             let mut out = Out::new();
             let id = match what {
-                What::Deliver(id, _) | What::Wake(id) if self.crashed[id as usize] => continue,
+                What::Send(id, ..) | What::Deliver(id, _) | What::Wake(id) if self.crashed[id as usize] => continue,
                 // Woken for something that has been settled since then.
                 What::Wake(id) if self.nodes[id as usize].wake() > at => continue,
                 What::Wake(id) => {
                     self.nodes[id as usize].tick(at, &mut out);
+                    if !out.is_empty() {
+                        self.nodes[id as usize].hold(self.slow_until[id as usize]);
+                    }
                     id
+                }
+                What::Send(id, to, message) => {
+                    self.send(id, to, message);
+                    continue;
+                }
+                What::Deliver(id, message) if self.slow_until[id as usize] > at => {
+                    self.push(self.slow_until[id as usize], What::Deliver(id, message));
+                    continue;
                 }
                 What::Deliver(id, message) => {
                     self.nodes[id as usize].receive(at, message, &mut out);
@@ -110,14 +135,22 @@ impl Sim {
         self.now = until;
     }
 
+    fn send(&mut self, id: Id, to: Id, message: Message) {
+        let free = self.slow_until[id as usize];
+        if free > self.now {
+            return self.push(free, What::Send(id, to, message));
+        }
+        self.messages += 1;
+        if !self.rng.chance(self.network.loss) {
+            let (least, most) = self.network.delay;
+            let delay = least + self.rng.below(most - least + 1);
+            self.push(self.now + delay, What::Deliver(to, message));
+        }
+    }
+
     fn after(&mut self, id: Id, out: Out) {
         for (to, message) in out {
-            self.messages += 1;
-            if !self.rng.chance(self.network.loss) {
-                let (least, most) = self.network.delay;
-                let delay = least + self.rng.below(most - least + 1);
-                self.push(self.now + delay, What::Deliver(to, message));
-            }
+            self.send(id, to, message);
         }
         let node = &mut self.nodes[id as usize];
         self.log.extend(node.events.drain(..).map(|e| (self.now, id, e)));

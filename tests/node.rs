@@ -4,7 +4,7 @@ use swim_lite::node::{Body, Config, Event, Id, Message, Node, Out, State, Update
 use swim_lite::rng::Rng;
 
 fn update(id: Id, state: State, incarnation: u32) -> Update {
-    Update { id, state, incarnation }
+    Update { by: 2, id, state, incarnation }
 }
 
 fn node(id: Id, n: u32) -> Node {
@@ -147,10 +147,11 @@ fn a_member_objects_to_news_of_its_end() {
     for state in [State::Suspect, State::Faulty] {
         let mut a = node(0, 5);
         let out = tell(&mut a, 0, 1, Body::Ping { seq: 1 }, vec![update(0, state, 3)]);
-        assert_eq!(out[0].1.gossip, [update(0, State::Alive, 4)]);
+        let objection = Update { by: 0, ..update(0, State::Alive, 4) };
+        assert_eq!(out[0].1.gossip, [objection]);
         // News about an earlier life needs no answer.
         let out = tell(&mut a, 1, 1, Body::Ping { seq: 2 }, vec![update(0, state, 2)]);
-        assert_eq!(out[0].1.gossip, [update(0, State::Alive, 4)]);
+        assert_eq!(out[0].1.gossip, [objection]);
     }
 }
 

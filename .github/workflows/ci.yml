@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: cargo run --release > out.txt
+      - run: cargo run --release > out.txt && cargo run --release --example lifeguard >> out.txt
       - run: sed -n '/^```text/,/^```$/{/^```/!p}' README.md > want.txt; ! grep -vxFf out.txt want.txt
 
   nix:

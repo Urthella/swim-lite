@@ -18,6 +18,8 @@ pub enum State {
 /// What is known about a member, and what gossip carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Update {
+    /// Who says so. Only matters for suspicions: two that come from different members count as two.
+    pub by: Id,
     pub id: Id,
     pub state: State,
     pub incarnation: u32,
@@ -49,6 +51,10 @@ pub enum Body {
         seq: u64,
         target: Id,
     },
+    /// From a helper: "I am here, but the target has not answered me either."
+    Nack {
+        seq: u64,
+    },
     /// A new member to one that it knows.
     Join,
     /// The answer to `Join`: the gossip holds everyone.
@@ -70,6 +76,30 @@ pub enum Event {
     Changed(Update),
 }
 
+/// The three parts of Lifeguard (Dadgar, Phillips, Currey, 2017), each on its own switch. They make a member that is
+/// slow itself doubt itself before it doubts the others.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lifeguard {
+    /// Probe more slowly and wait longer while its own probes go wrong.
+    pub probe: bool,
+    /// Start with a long suspicion, and shorten it for each other member that has the same one.
+    pub suspicion: bool,
+    /// Tell a suspect about it in every ping.
+    pub buddy: bool,
+}
+
+impl Lifeguard {
+    pub const NONE: Lifeguard = Lifeguard { probe: false, suspicion: false, buddy: false };
+    pub const ALL: Lifeguard = Lifeguard { probe: true, suspicion: true, buddy: true };
+}
+
+/// S in the Lifeguard paper: how far a member's doubt in itself goes.
+const WORST_HEALTH: u32 = 8;
+/// K: so many others have to agree for the shortest suspicion.
+const CONFIRMATIONS: usize = 3;
+/// Beta: the longest suspicion is so many times the shortest.
+const LONGEST: f64 = 6.0;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// T' in the paper.
@@ -84,11 +114,20 @@ pub struct Config {
     pub piggyback: usize,
     /// How long a suspect may stay one: `alpha * log10(n)` periods. `None` turns suspicion off, as in section 3.
     pub suspicion: Option<f64>,
+    pub lifeguard: Lifeguard,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { period: 1000, timeout: 300, helpers: 3, lambda: 3.0, piggyback: 6, suspicion: Some(5.0) }
+        Config {
+            period: 1000,
+            timeout: 300,
+            helpers: 3,
+            lambda: 3.0,
+            piggyback: 6,
+            suspicion: Some(5.0),
+            lifeguard: Lifeguard::default(),
+        }
     }
 }
 
@@ -97,7 +136,26 @@ struct Probe {
     seq: u64,
     asked_others: bool,
     answered: bool,
-    started: Time,
+    /// When to ask others.
+    ask_at: Time,
+    /// Helpers that were asked and have not said a word.
+    silent: Vec<Id>,
+}
+
+struct Suspicion {
+    since: Time,
+    /// Who suspects it, the first one included.
+    by: Vec<Id>,
+    /// When it becomes faulty.
+    until: Time,
+}
+
+/// A ping sent for another member.
+struct Relay {
+    asker: Id,
+    their_seq: u64,
+    nack_at: Option<Time>,
+    forget_at: Time,
 }
 
 struct Rumor {
@@ -112,15 +170,16 @@ pub struct Node {
     incarnation: u32,
     /// Everyone but itself, the faulty ones too.
     members: BTreeMap<Id, Update>,
-    /// When a suspect becomes faulty.
-    suspects: BTreeMap<Id, Time>,
+    suspects: BTreeMap<Id, Suspicion>,
+    /// 0 is good. LHM in the Lifeguard paper.
+    health: u32,
     /// Probe targets in random order. `next` goes round it once, then it is shuffled again (section 4.3).
     order: Vec<Id>,
     next: usize,
     probe: Option<Probe>,
     next_period: Time,
-    /// Pings sent for others: own seq -> (who asked, their seq, when to forget it).
-    relays: BTreeMap<u64, (Id, u64, Time)>,
+    /// By the seq of the ping.
+    relays: BTreeMap<u64, Relay>,
     rumors: Vec<Rumor>,
     seq: u64,
     pub events: Vec<Event>,
@@ -131,8 +190,10 @@ pub type Out = Vec<(Id, Message)>;
 impl Node {
     /// A member that knows `peers` already. Its first protocol period starts at `start`.
     pub fn new(id: Id, peers: impl Iterator<Item = Id>, config: Config, mut rng: Rng, start: Time) -> Self {
-        let members: BTreeMap<_, _> =
-            peers.filter(|&p| p != id).map(|id| (id, Update { id, state: State::Alive, incarnation: 0 })).collect();
+        let members: BTreeMap<_, _> = peers
+            .filter(|&p| p != id)
+            .map(|id| (id, Update { by: id, id, state: State::Alive, incarnation: 0 }))
+            .collect();
         let mut order: Vec<Id> = members.keys().copied().collect();
         rng.shuffle(&mut order);
         Node {
@@ -142,6 +203,7 @@ impl Node {
             incarnation: 0,
             members,
             suspects: BTreeMap::new(),
+            health: 0,
             order,
             next: 0,
             probe: None,
@@ -155,8 +217,12 @@ impl Node {
 
     /// Ask `contact` to let this member in.
     pub fn join(&mut self, contact: Id, out: &mut Out) {
-        self.spread(Update { id: self.id, state: State::Alive, incarnation: self.incarnation });
+        self.spread(self.myself());
         self.send(contact, Body::Join, out);
+    }
+
+    fn myself(&self) -> Update {
+        Update { by: self.id, id: self.id, state: State::Alive, incarnation: self.incarnation }
     }
 
     pub fn state_of(&self, id: Id) -> Option<State> {
@@ -165,45 +231,70 @@ impl Node {
 
     /// When `tick` has something to do.
     pub fn wake(&self) -> Time {
-        let help =
-            self.probe.as_ref().filter(|p| !p.answered && !p.asked_others).map(|p| p.started + self.config.timeout);
-        let suspect = self.suspects.values().min().copied();
-        [help, suspect].into_iter().flatten().fold(self.next_period, Time::min)
+        let help = self.probe.iter().filter(|p| !p.answered && !p.asked_others).map(|p| p.ask_at);
+        let suspects = self.suspects.values().map(|s| s.until);
+        let nacks = self.relays.values().filter_map(|r| r.nack_at);
+        help.chain(suspects).chain(nacks).fold(self.next_period, Time::min)
     }
 
     pub fn tick(&mut self, now: Time, out: &mut Out) {
-        let expired: Vec<Id> = self.suspects.iter().filter(|&(_, &at)| at <= now).map(|(&id, _)| id).collect();
+        let expired: Vec<Id> = self.suspects.iter().filter(|(_, s)| s.until <= now).map(|(&id, _)| id).collect();
         for id in expired {
             let incarnation = self.members[&id].incarnation;
-            self.learn(Update { id, state: State::Faulty, incarnation }, now);
+            self.learn(Update { by: self.id, id, state: State::Faulty, incarnation }, now);
+        }
+        let mut nacks = Vec::new();
+        for r in self.relays.values_mut().filter(|r| r.nack_at.is_some_and(|at| at <= now)) {
+            r.nack_at = None;
+            nacks.push((r.asker, r.their_seq));
+        }
+        for (asker, seq) in nacks {
+            self.send(asker, Body::Nack { seq }, out);
         }
         if now >= self.next_period {
             self.end_period(now);
-            self.next_period = now + self.config.period;
+            self.next_period = now + self.config.period * self.patience();
             self.start_period(now, out);
-        } else if let Some(p) = &mut self.probe
-            && !p.answered
-            && !p.asked_others
-            && now >= p.started + self.config.timeout
-        {
-            p.asked_others = true;
+        } else if let Some(p) = self.probe.as_ref().filter(|p| !p.answered && !p.asked_others && now >= p.ask_at) {
             let (target, seq) = (p.target, p.seq);
-            for helper in self.pick_helpers(target) {
+            let helpers = self.pick_helpers(target);
+            for &helper in &helpers {
                 self.send(helper, Body::PingReq { seq, target }, out);
             }
+            let p = self.probe.as_mut().unwrap();
+            p.asked_others = true;
+            p.silent = helpers;
         }
     }
 
+    /// Its probing goes on at `until` and not before. For a member that is stuck in sending a message.
+    pub fn hold(&mut self, until: Time) {
+        self.next_period = self.next_period.max(until);
+    }
+
+    /// How many times longer it takes its time because of its own health.
+    fn patience(&self) -> Time {
+        Time::from(if self.config.lifeguard.probe { self.health + 1 } else { 1 })
+    }
+
+    fn worse(&mut self) {
+        self.health = (self.health + 1).min(WORST_HEALTH);
+    }
+
     fn end_period(&mut self, now: Time) {
-        self.relays.retain(|_, &mut (_, _, until)| until > now);
-        let Some(Probe { target, answered, .. }) = self.probe.take() else {
-            return;
-        };
+        self.relays.retain(|_, r| r.forget_at > now);
+        let Some(Probe { target, answered, silent, .. }) = self.probe.take() else { return };
         self.events.push(Event::Probed { target, answered });
-        if !answered {
+        if answered {
+            self.health = self.health.saturating_sub(1);
+        } else {
+            self.worse();
+            if !silent.is_empty() {
+                self.worse();
+            }
             let incarnation = self.members[&target].incarnation;
             let state = if self.config.suspicion.is_some() { State::Suspect } else { State::Faulty };
-            self.learn(Update { id: target, state, incarnation }, now);
+            self.learn(Update { by: self.id, id: target, state, incarnation }, now);
         }
     }
 
@@ -219,7 +310,8 @@ impl Node {
             self.next += 1;
             if self.members[&target].state != State::Faulty {
                 let seq = self.next_seq();
-                self.probe = Some(Probe { target, seq, asked_others: false, answered: false, started: now });
+                let ask_at = now + self.config.timeout * self.patience();
+                self.probe = Some(Probe { target, seq, asked_others: false, answered: false, ask_at, silent: vec![] });
                 self.send(target, Body::Ping { seq }, out);
                 return;
             }
@@ -243,21 +335,28 @@ impl Node {
             Body::Ping { seq } => self.send(from, Body::Ack { seq }, out),
             Body::PingReq { seq, target } => {
                 let own = self.next_seq();
-                self.relays.insert(own, (from, seq, now + self.config.period));
+                let nack_at = self.config.lifeguard.probe.then_some(now + self.config.timeout * 4 / 5);
+                // The asker may be a patient one.
+                let forget_at = now + self.config.period * Time::from(WORST_HEALTH + 1);
+                self.relays.insert(own, Relay { asker: from, their_seq: seq, nack_at, forget_at });
                 self.send(target, Body::Ping { seq: own }, out);
             }
             Body::Ack { seq } => {
-                if let Some((asker, their_seq, _)) = self.relays.remove(&seq) {
-                    self.send(asker, Body::Ack { seq: their_seq }, out);
+                if let Some(r) = self.relays.remove(&seq) {
+                    self.send(r.asker, Body::Ack { seq: r.their_seq }, out);
                 } else if let Some(p) = &mut self.probe
                     && p.seq == seq
                 {
                     p.answered = true;
                 }
             }
+            Body::Nack { seq } => {
+                if let Some(p) = self.probe.as_mut().filter(|p| p.seq == seq) {
+                    p.silent.retain(|&h| h != from);
+                }
+            }
             Body::Join => {
-                let me = Update { id: self.id, state: State::Alive, incarnation: self.incarnation };
-                let gossip = self.members.values().copied().chain([me]).collect();
+                let gossip = self.members.values().copied().chain([self.myself()]).collect();
                 out.push((from, Message { from: self.id, body: Body::Welcome, gossip }));
             }
             Body::Welcome => {}
@@ -269,12 +368,13 @@ impl Node {
         if update.id == self.id {
             if update.state != State::Alive && update.incarnation >= self.incarnation {
                 self.incarnation = update.incarnation + 1;
-                self.spread(Update { id: self.id, state: State::Alive, incarnation: self.incarnation });
+                self.worse();
+                self.spread(self.myself());
             }
             return;
         }
         match self.members.get(&update.id) {
-            Some(old) if !update.overrides(old) => return,
+            Some(old) if !update.overrides(old) => return self.confirm(update),
             Some(_) => {}
             None => {
                 let at = self.rng.below(self.order.len() as u64 + 1) as usize;
@@ -287,19 +387,40 @@ impl Node {
         self.members.insert(update.id, update);
         self.suspects.remove(&update.id);
         if update.state == State::Suspect {
-            self.suspects.insert(update.id, now + self.suspicion_timeout());
+            let until = now + self.suspicion_timeout(0);
+            self.suspects.insert(update.id, Suspicion { since: now, by: vec![update.by], until });
         }
         self.events.push(Event::Changed(update));
         self.spread(update);
+    }
+
+    /// Someone else has the same suspicion: less reason to wait. That is worth passing on too.
+    fn confirm(&mut self, update: Update) {
+        let same = update.state == State::Suspect && self.members[&update.id].incarnation == update.incarnation;
+        let Some(s) = self.suspects.get(&update.id).filter(|_| same && self.config.lifeguard.suspicion) else { return };
+        if s.by.len() > CONFIRMATIONS || s.by.contains(&update.by) {
+            return;
+        }
+        let until = s.since + self.suspicion_timeout(s.by.len());
+        let s = self.suspects.get_mut(&update.id).unwrap();
+        s.by.push(update.by);
+        s.until = until;
+        self.rumors.push(Rumor { update, sent: 0 });
     }
 
     fn size(&self) -> f64 {
         1.0 + self.members.values().filter(|m| m.state != State::Faulty).count() as f64
     }
 
-    fn suspicion_timeout(&self) -> Time {
+    fn suspicion_timeout(&self, confirmations: usize) -> Time {
         let alpha = self.config.suspicion.unwrap_or(0.0);
-        (alpha * self.size().log10().max(1.0) * self.config.period as f64) as Time
+        let shortest = alpha * self.size().log10().max(1.0) * self.config.period as f64;
+        // A group can be too small for that many confirmations.
+        if !self.config.lifeguard.suspicion || self.size() < CONFIRMATIONS as f64 + 2.0 {
+            return shortest as Time;
+        }
+        let agreement = (confirmations as f64 + 1.0).ln() / (CONFIRMATIONS as f64 + 1.0).ln();
+        (shortest * (LONGEST - (LONGEST - 1.0) * agreement)) as Time
     }
 
     fn spread(&mut self, update: Update) {
@@ -310,11 +431,16 @@ impl Node {
     /// Those that went out least go first, and each goes out a limited number of times.
     fn send(&mut self, to: Id, body: Body, out: &mut Out) {
         self.rumors.sort_by_key(|r| r.sent);
-        let gossip = self.rumors.iter_mut().take(self.config.piggyback).map(|r| {
+        let mut gossip = Vec::new();
+        let ping = matches!(body, Body::Ping { .. });
+        if self.config.lifeguard.buddy && ping && self.state_of(to) == Some(State::Suspect) {
+            gossip.push(Update { by: self.id, ..self.members[&to] });
+        }
+        for r in self.rumors.iter_mut().take(self.config.piggyback.saturating_sub(gossip.len())) {
             r.sent += 1;
-            r.update
-        });
-        out.push((to, Message { from: self.id, body, gossip: gossip.collect() }));
+            gossip.push(r.update);
+        }
+        out.push((to, Message { from: self.id, body, gossip }));
         let limit = (self.config.lambda * self.size().log2()).ceil() as u32;
         self.rumors.retain(|r| r.sent < limit);
     }

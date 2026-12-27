@@ -1,6 +1,6 @@
 //! The experiments. Each gives a number that the SWIM paper has a formula for, or compares two ways.
 
-use crate::node::{Config, Event, State, Time};
+use crate::node::{Config, Event, Lifeguard, State, Time};
 use crate::sim::{Network, Sim};
 use std::collections::BTreeSet;
 
@@ -103,4 +103,47 @@ pub fn wrongly_faulty(n: u32, loss: f64, config: Config, periods: u64) -> usize 
     let mut sim = Sim::new(n, config, Network { loss, ..Network::default() }, 1, false);
     sim.run(periods * config.period);
     sim.faulty().map(|(_, _, u)| (u.id, u.incarnation)).collect::<BTreeSet<_>>().len()
+}
+
+/// What went wrong in a group with slow members.
+#[derive(Debug, Default, PartialEq)]
+pub struct Harm {
+    /// A member, slow or not, that took a healthy one for faulty. FP in the Lifeguard paper.
+    pub anywhere: usize,
+    /// Only those where neither of the two was slow: FP-.
+    pub at_healthy: usize,
+}
+
+/// One case of the interval experiment of the Lifeguard paper: `slow` of 128 members send and read nothing for `pause`
+/// ms, then are fine for `rest` ms, again and again for two minutes.
+pub fn slow_members(config: Config, slow: u32, pause: Time, rest: Time, seed: u64) -> Harm {
+    let mut sim = Sim::new(128, config, Network::default(), seed, false);
+    sim.run(15_000);
+    while sim.now < 135_000 {
+        (0..slow).for_each(|id| sim.slow_down(id, pause));
+        sim.run(sim.now + pause + rest);
+    }
+    let mut harm = Harm::default();
+    for (_, by, _) in sim.faulty().filter(|(_, _, u)| u.id >= slow) {
+        harm.anywhere += 1;
+        harm.at_healthy += usize::from(by >= slow);
+    }
+    harm
+}
+
+/// Milliseconds from a crash until the first member calls it one, and until all do, for each of `runs` crashes.
+pub fn crash_times(lifeguard: Lifeguard, runs: u64) -> (Vec<Time>, Vec<Time>) {
+    let config = Config { lifeguard, ..Config::default() };
+    let times = |seed| {
+        let mut sim = Sim::new(128, config, Network::default(), seed, false);
+        sim.run(5_000);
+        sim.crash(0);
+        while sim.believers(0, State::Faulty) < 127 {
+            sim.run(sim.now + 1_000);
+        }
+        let mut faulty = sim.faulty().map(|(at, ..)| at);
+        let first = faulty.next().unwrap();
+        (first - 5_000, faulty.next_back().unwrap() - 5_000)
+    };
+    (0..runs).map(times).unzip()
 }

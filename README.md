@@ -68,11 +68,63 @@ Healthy members declared faulty (100 members, 1000 periods)
             20%          4226       4412          1
 ```
 
+## Lifeguard
+
+SWIM has a blind spot: a member that is slow itself takes the others for dead, since it does not get to their answers
+in time. [Lifeguard](https://arxiv.org/abs/1707.00788) (Dadgar, Phillips, Currey, 2017), which HashiCorp added to
+memberlist, adds three things. Each has a switch here:
+
+- `probe`: a member whose probes go wrong doubts itself first. It probes more slowly and waits longer. Helpers say so
+  when they get no answer either, so it can tell a dead target from its own trouble.
+- `suspicion`: a suspicion starts six times as long, and shortens as others come to share it.
+- `buddy`: a ping to a suspect carries the suspicion, so that it can object at once.
+
+`cargo run --release --example lifeguard` makes some members slow the way the paper does: at the first message that they
+want to send, they get stuck, and they read nothing either. I assume that the time for answers and suspicions goes on
+meanwhile. The cases are part of the paper's interval experiment, with one run each instead of ten.
+
+```text
+Healthy members taken for faulty while others are slow, 6 updates a message
+(128 members; 4, 16 or 32 are stuck for 2, 8, 16 or 33 s at a time, with 1 ms to 16 s in between; 96 runs)
+  protocol     anywhere          at healthy members
+  SWIM           291920 100.00%      229171 100.00%
+  + probe        196526  67.32%      149186  65.10%
+  + suspicion     58527  20.05%       46498  20.29%
+  + buddy        187538  64.24%      146640  63.99%
+  all three       15239   5.22%       12128   5.29%
+
+Healthy members taken for faulty while others are slow, 30 updates a message
+(128 members; 4, 16 or 32 are stuck for 2, 8, 16 or 33 s at a time, with 1 ms to 16 s in between; 96 runs)
+  protocol     anywhere          at healthy members
+  SWIM            24296 100.00%        1051 100.00%
+  + probe         26824 110.41%        1123 106.85%
+  + suspicion       144   0.59%          10   0.95%
+  + buddy         23210  95.53%         373  35.49%
+  all three         201   0.83%          13   1.24%
+```
+
+Real crashes are found just as fast, since many members notice them and agree:
+
+```text
+Seconds from a crash until members know (100 crashes, median and worst)
+  protocol     the first       all
+  SWIM         12.5  16.8    15.3  19.9
+  all three    12.5  16.8    15.4  19.9
+```
+
+The paper has, in the same order: `probe` 67.72% and 32.88%, `suspicion` 3.00% and 6.71%, `buddy` 94.08% and 44.57%, all
+three 1.53% and 1.89%. With 30 updates a message this simulation agrees that `suspicion` does most of the work and
+`buddy` helps mostly at the healthy members. It does not agree on `probe`, which alone makes things worse here. A likely
+reason, not tested: news travels only in probes here, so a member that probes less also hears and tells less, while
+memberlist gossips apart from its probes. That would also fit how much more harm there is with 6 updates a message.
+memberlist also probes over TCP and exchanges its full state now and then, and waits 500 ms for an answer, not 300.
+
 ## How it is built
 
 - `src/node.rs`: one member. It has no clock, socket or thread. Time and messages go in, messages come out.
 - `src/sim.rs`: the network. It loses and delays messages and crashes members, all from one seed.
 - `src/measure.rs`: the experiments and the formulas.
+- `tests/node.rs` and `tests/lifeguard.rs` drive one member by hand, `tests/group.rs` whole groups.
 
 ```rust
 use swim_lite::{node::{Config, State}, sim::{Network, Sim}};

@@ -53,6 +53,40 @@ fn a_slow_network_needs_helpers() {
 }
 
 #[test]
+fn a_slow_member_neither_reads_nor_gets_a_word_out() {
+    let mut sim = Sim::new(4, Config::default(), Network::default(), 1, false);
+    sim.slow_down(0, 9_000);
+    sim.slow_down(0, 1);
+    let new = sim.join(1);
+    sim.run(8_999);
+    assert_eq!(sim.nodes[0].state_of(new), None);
+    assert!(sim.nodes[2].state_of(new).is_some() && sim.nodes[3].state_of(new).is_some());
+    let blames = |sim: &Sim, at_others| {
+        let said = |by, u: &swim_lite::node::Update| u.by == 0 && u.state == State::Suspect && (by != 0) == at_others;
+        sim.log.iter().filter(|(_, by, e)| matches!(e, Event::Changed(u) if said(*by, u))).count()
+    };
+    assert_eq!((blames(&sim, false), blames(&sim, true)), (0, 0), "stuck in sending its first ping");
+    sim.run(12_000);
+    assert_eq!(sim.nodes[0].state_of(new), Some(State::Alive));
+    assert_eq!(blames(&sim, false), 1, "the time for the answer is over");
+    assert!(blames(&sim, true) > 0);
+}
+
+#[test]
+fn a_slow_member_that_crashes_never_gets_its_words_out() {
+    let mut sim = Sim::new(4, Config::default(), Network::default(), 1, false);
+    sim.slow_down(0, 9_000);
+    sim.run(5_000);
+    let before = sim.messages;
+    sim.crash(0);
+    for id in 1..4 {
+        sim.crash(id);
+    }
+    sim.run(20_000);
+    assert_eq!(sim.messages, before);
+}
+
+#[test]
 fn each_member_probes_each_other_at_most_2n_minus_1_periods_apart() {
     let (n, period) = (12, Config::default().period);
     let mut sim = Sim::new(n, Config::default(), Network::default(), 3, true);
